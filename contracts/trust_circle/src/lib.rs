@@ -1,8 +1,14 @@
 #![no_std]
 #![allow(deprecated)]
 use soroban_sdk::{
-    contract, contractimpl, contracttype, token, Address, Env, Map, String, Symbol, Vec,
+    contract, contractimpl, contracttype, token, Address, Bytes, BytesN, Env, Map, String, Symbol, Vec,
 };
+
+mod multi_asset;
+mod sdp_onboarding;
+mod oracle;
+mod clawback;
+mod reputation_zk;
 
 // ── Storage keys ──────────────────────────────────────────────────────────────
 
@@ -31,6 +37,22 @@ pub struct Circle {
     pub cycle_deadline: u64,
     pub cycle_length_secs: u64,
     pub is_active: bool,
+    // ── New fields ──────────────────────────────────────────────
+    /// Asset the payout recipient wants to receive. Defaults to
+    /// `usdc_token` for circles that don't opt in to multi-asset
+    /// contributions. See multi_asset.rs.
+    pub payout_asset: Address,
+    /// Local-currency denomination for display/pricing. `Usdc` means the
+    /// circle behaves exactly as before. See oracle.rs.
+    pub denomination: oracle::Denomination,
+    /// The per-cycle contribution amount expressed in `denomination`'s
+    /// units (ignored when denomination is Usdc, where
+    /// `contribution_amount` is already authoritative).
+    pub denominated_amount: i128,
+    /// Whether this circle's settlement asset uses clawback-based dispute
+    /// resolution. See clawback.rs.
+    pub clawback_enabled: bool,
+    pub clawback_authority: Option<Address>,
 }
 
 #[contracttype]
@@ -91,7 +113,7 @@ impl TrustCircle {
         let circle = Circle {
             name: name.clone(),
             admin,
-            usdc_token,
+            usdc_token: usdc_token.clone(),
             contribution_amount,
             members,
             current_cycle: 1,
@@ -99,6 +121,13 @@ impl TrustCircle {
             cycle_deadline: now + cycle_length_secs,
             cycle_length_secs,
             is_active: true,
+            // Defaults keep existing behavior identical for circles that
+            // don't opt into any new feature.
+            payout_asset: usdc_token,
+            denomination: oracle::Denomination::Usdc,
+            denominated_amount: 0,
+            clawback_enabled: false,
+            clawback_authority: None,
         };
 
         env.storage().instance().set(&DataKey::Circle, &circle);
@@ -476,6 +505,135 @@ impl TrustCircle {
             .get(&DataKey::Proposals)
             .unwrap();
         proposals.get(proposal_id).unwrap()
+    }
+
+    // ── New functions ────────────────────────────────────────
+
+    // Feature: multi-asset contributions (multi_asset.rs)
+
+    /// Member sets their preferred contribution asset (XLM, USDC, EURC,
+    /// NGNC, ...). Optional — members who never call this stay on the
+    /// circle's default `usdc_token`.
+    pub fn set_contribution_asset(env: Env, member: Address, asset: Address) {
+        multi_asset::set_contribution_asset(&env, member, asset)
+    }
+
+    /// Records a contribution settled via a classic `PathPaymentStrictReceive`
+    /// operation submitted in the same transaction as this call. See
+    /// multi_asset.rs for why the path payment itself can't be executed
+    /// from inside this contract.
+    pub fn contribute_multi_asset(
+        env: Env,
+        member: Address,
+        cycle: u32,
+        source_asset: Address,
+        source_amount: i128,
+        settled_amount: i128,
+        min_dest_amount: i128,
+    ) -> Result<multi_asset::AssetContribution, multi_asset::MultiAssetError> {
+        multi_asset::record_path_payment_contribution(
+            &env, member, cycle, source_asset, source_amount, settled_amount, min_dest_amount,
+        )
+    }
+
+    // Feature: unbanked member onboarding via SDP (sdp_onboarding.rs)
+
+    /// Admin adds a member who has no Stellar wallet yet, identified only
+    /// by a hashed phone number.
+    pub fn add_offchain_member(
+        env: Env,
+        admin: Address,
+        phone_hash: BytesN<32>,
+        rotation_slot: u32,
+    ) -> Result<(), sdp_onboarding::SdpError> {
+        let circle: Circle = env.storage().instance().get(&DataKey::Circle).unwrap();
+        sdp_onboarding::add_offchain_member(&env, admin, circle.admin, phone_hash, rotation_slot)
+    }
+
+    /// New member claims their SDP-issued wallet, replacing the
+    /// phone-hash placeholder with a real address.
+    pub fn claim_membership(
+        env: Env,
+        phone_hash: BytesN<32>,
+        new_address: Address,
+        sdp_proof: Bytes,
+    ) -> Result<(), sdp_onboarding::SdpError> {
+        sdp_onboarding::claim_membership(&env, phone_hash, new_address, sdp_proof)
+    }
+
+    /// Read the claim status of an offchain member (read-only).
+    pub fn get_offchain_member(
+        env: Env,
+        phone_hash: BytesN<32>,
+    ) -> Option<sdp_onboarding::OffchainMember> {
+        sdp_onboarding::get_offchain_member(&env, phone_hash)
+    }
+
+    // Feature: Reflector oracle pricing (oracle.rs)
+
+    /// Reads Reflector and returns the current USDC amount owed for a
+    /// circle denominated in NGN/GHS/KES. Rejects quotes older than 5
+    /// minutes.
+    pub fn required_usdc_amount(
+        env: Env,
+        reflector_contract: Address,
+        denomination: oracle::Denomination,
+        denominated_amount: i128,
+    ) -> Result<i128, oracle::OracleError> {
+        oracle::required_usdc_amount(&env, &reflector_contract, denomination, denominated_amount)
+    }
+
+    // Feature: clawback-based dispute resolution (clawback.rs)
+
+    /// Admin designates a dispute authority and records the settlement
+    /// asset for this circle. The caller (frontend) must have already
+    /// verified the asset has `AUTH_CLAWBACK_ENABLED` set via Horizon —
+    /// this contract cannot check classic asset flags itself.
+    pub fn configure_clawback(env: Env, admin: Address, authority: Address, asset: Address) {
+        let circle_id = env.current_contract_address();
+        clawback::configure_clawback(&env, circle_id, admin, authority, asset)
+    }
+
+    /// Authority raises a dispute against a member's contribution for a
+    /// given cycle. Does not execute the clawback itself — creates an
+    /// on-chain, timestamped record justifying a classic clawback
+    /// transaction submitted separately.
+    pub fn raise_dispute(
+        env: Env,
+        authority: Address,
+        against_member: Address,
+        cycle: u32,
+        reason: String,
+    ) -> Result<u32, clawback::ClawbackError> {
+        let circle_id = env.current_contract_address();
+        clawback::raise_dispute(&env, circle_id, authority, against_member, cycle, reason)
+    }
+
+    /// Marks a dispute resolved once the authority confirms the classic
+    /// clawback transaction landed (or the dispute was resolved without
+    /// one).
+    pub fn resolve_dispute(
+        env: Env,
+        dispute_id: u32,
+        authority: Address,
+    ) -> Result<(), clawback::ClawbackError> {
+        let circle_id = env.current_contract_address();
+        clawback::resolve_dispute(&env, circle_id, dispute_id, authority)
+    }
+
+    // Feature: private reputation proofs — ROADMAP, not implemented
+    // (reputation_zk.rs)
+
+    /// Always returns `NotImplemented` until the ZK circuit is built and
+    /// independently audited. Included now so the interface is stable for
+    /// downstream code to build against. Do not gate any access control on
+    /// this function's result yet.
+    pub fn verify_reputation_proof(
+        env: Env,
+        prover: Address,
+        proof: reputation_zk::ReputationProof,
+    ) -> Result<bool, reputation_zk::ZkError> {
+        reputation_zk::verify_reputation_proof(&env, prover, proof)
     }
 }
 
